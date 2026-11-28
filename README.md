@@ -1,5 +1,7 @@
 # elevated-ps — 提权 PowerShell 工具（DeepSeek Harness 插件）
 
+[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
+
 一个 [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) Host 插件，给模型增加一个 `elevated_ps` 工具：以**管理员权限**执行 PowerShell 7 脚本，同时保持 Harness 主进程以普通权限运行。
 
 ## 为什么需要它

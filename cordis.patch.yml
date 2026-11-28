@@ -1,0 +1,4 @@
+- insert:
+    - id: elevated-ps
+      name: '@local/elevated-ps'
+      config: {}

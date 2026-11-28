@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Elevated PowerShell",
+    "description": "Adds an elevated_ps tool that runs PowerShell 7 scripts with administrator privileges through a persistent hidden worker, keeping the Harness process non-elevated.",
+    "detail": "docs/DETAIL.md"
+  }
+}

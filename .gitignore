@@ -1,0 +1,4 @@
+.elev/
+worker/.elev/
+*.log
+node_modules/

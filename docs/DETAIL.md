@@ -4,8 +4,8 @@ A tool that runs PowerShell 7 scripts with administrator privileges through a pe
 
 ## How it works
 
-1. The tool calls `elev_run.ps1`, which atomically drops the script into `.elev/queue/<guid>.ps1` under the user profile.
-2. A persistent, hidden, high-integrity PowerShell worker picks up the job, runs it in a fresh PowerShell 7 process, and writes the result to `.elev/done/<guid>.out`.
+1. The tool calls `elev_run.ps1`, which atomically drops the script into `%LOCALAPPDATA%\\dsh-elevated-ps\\queue/<guid>.ps1` under the user profile.
+2. A persistent, hidden, high-integrity PowerShell worker picks up the job, runs it in a fresh PowerShell 7 process, and writes the result to `%LOCALAPPDATA%\\dsh-elevated-ps\\done/<guid>.out`.
 3. The tool polls that file and returns the output, including an `EXIT=<code>` line.
 
 If the worker is not running, the first tool call starts it automatically through `elev_boot.ps1`; a single UAC prompt appears, which the user must accept.

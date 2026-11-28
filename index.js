@@ -1,22 +1,19 @@
 /**
  * Host tool plugin: elevated_ps
  *
- * Exposes a model-facing tool that runs a PowerShell 7 script through a
- * persistent elevated worker (file-queue IPC). The DSH process stays
- * non-elevated; a hidden high-integrity worker executes the payload and
- * returns its output. All paths resolve relative to this plugin's own
- * directory, so the bundle is portable across machines.
+ * Runs a PowerShell 7 script through a persistent elevated worker over a file
+ * queue. The DSH process stays non-elevated; a hidden high-integrity worker
+ * executes the payload and returns its output.
  *
- * Security notes:
- *  - The script is delivered to elev_run.ps1 over stdin, never as a command
- *    line argument (avoids ENAMETOOLONG and process-list disclosure).
- *  - The worker holds a named Mutex so only one elevated instance runs.
- *  - Results are written atomically by the worker.
+ * Liveness is judged by a heartbeat file the worker refreshes each loop, never
+ * by submitting a probe *job*: a busy worker must not be mistaken for a dead
+ * one, which would otherwise trigger a redundant UAC prompt.
  */
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
+import { statSync } from 'node:fs'
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const WORKER_DIR = join(PLUGIN_DIR, 'worker')
@@ -24,18 +21,24 @@ const WORKER_DIR = join(PLUGIN_DIR, 'worker')
 export const name = 'elevated-ps'
 export const inject = ['tools']
 
+// Prefer the real LOCALAPPDATA (domain redirection, OneDrive takeover) and only
+// fall back to a homedir guess when the variable is absent.
+const LOCAL_APP_DATA = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
+
 const DEFAULTS = {
   elevRunPath: join(WORKER_DIR, 'elev_run.ps1'),
   elevBootPath: join(WORKER_DIR, 'elev_boot.ps1'),
   pwshPath: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
-  elevDir: join(homedir(), 'AppData', 'Local', 'dsh-elevated-ps'),
+  elevDir: join(LOCAL_APP_DATA, 'dsh-elevated-ps'),
   timeoutMs: 120000,
 }
 const MAX_TIMEOUT_SEC = 600
+const HEARTBEAT_FRESH_MS = 10000
 
 function resolveConfig(config) {
-  const pick = (key) => typeof config[key] === 'string' && config[key] ? config[key] : DEFAULTS[key]
-  const tm = typeof config.timeoutMs === 'number' && config.timeoutMs > 0 ? config.timeoutMs : DEFAULTS.timeoutMs
+  const cfg = config || {}
+  const pick = (key) => typeof cfg[key] === 'string' && cfg[key] ? cfg[key] : DEFAULTS[key]
+  const tm = typeof cfg.timeoutMs === 'number' && cfg.timeoutMs > 0 ? cfg.timeoutMs : DEFAULTS.timeoutMs
   return {
     elevRunPath: pick('elevRunPath'),
     elevBootPath: pick('elevBootPath'),
@@ -69,11 +72,13 @@ const OUTPUT_SCHEMA = {
   additionalProperties: false,
   properties: {
     output: { type: 'string' },
+    exitCode: { type: 'number' },
+    truncated: { type: 'boolean' },
     error: { type: 'string' },
   },
 }
 
-/** Run a ps1 file with args; optionally feed scriptText over stdin. Resolves with {stdout, stderr, code}. */
+/** Run a ps1 with args; optionally feed scriptText on stdin. Resolves {stdout, stderr, code}. */
 function runPs(cfg, scriptFile, args, scriptText, timeoutMs) {
   return new Promise((resolve, reject) => {
     const child = spawn(cfg.pwshPath, [
@@ -84,47 +89,75 @@ function runPs(cfg, scriptFile, args, scriptText, timeoutMs) {
       env: { ...process.env, ELEV_DIR: cfg.elevDir, ELEV_PWSH: cfg.pwshPath },
     })
     let stdout = '', stderr = '', done = false
+    const finish = (fn, value) => { if (!done) { done = true; clearTimeout(timer); fn(value) } }
     const timer = setTimeout(() => {
       if (done) return
       done = true
       child.kill()
-      const e = new Error('process timed out')
-      e.code = 'ETIMEDOUT'
+      const e = new Error('process timed out'); e.code = 'ETIMEDOUT'
       reject(e)
     }, timeoutMs)
     child.stdout.on('data', (d) => { stdout += d })
     child.stderr.on('data', (d) => { stderr += d })
-    child.on('error', (e) => { if (!done) { done = true; clearTimeout(timer); reject(e) } })
-    child.on('close', (code) => {
-      if (done) return
-      done = true
-      clearTimeout(timer)
-      resolve({ stdout, stderr, code })
-    })
-    if (scriptText !== undefined) {
-      child.stdin.write(scriptText, 'utf8')
-    }
+    // A child that exits before consuming stdin raises EPIPE here; without a
+    // listener that 'error' event would terminate the whole Harness process.
+    child.stdin.on('error', () => {})
+    child.on('error', (e) => finish(reject, e))
+    child.on('close', (code) => finish(resolve, { stdout, stderr, code }))
+    if (scriptText !== undefined) child.stdin.write(scriptText, 'utf8')
     child.stdin.end()
   })
 }
 
 export function apply(ctx, config = {}) {
   const cfg = resolveConfig(config)
+  // Reuse one boot attempt across concurrent callers so two parallel calls
+  // cannot each launch an elevated worker.
+  let inflightBoot = null
 
-  async function ensureWorker() {
-    // Lightweight probe first: a harmless PING over stdin. Only boot if it fails.
+  function workerAlive() {
+    const hb = join(cfg.elevDir, 'worker.heartbeat')
     try {
-      const probe = await runPs(cfg, cfg.elevRunPath, ['-TimeoutSec', '3'], '"PING_" + $PID', 8000)
-      if (/PING_\d+/.test(probe.stdout || '')) return { ok: true }
-    } catch { /* worker not ready; boot below */ }
-    try {
-      const boot = await runPs(cfg, cfg.elevBootPath, [], undefined, 45000)
-      if (/WORKER_READY|WORKER_ALREADY_RUNNING/.test(boot.stdout || '')) return { ok: true }
-      // Do not echo full paths from the boot output back to the model.
-      return { ok: false, detail: (boot.stdout || '').split('\n')[0].trim() || 'boot produced no confirmation' }
-    } catch (err) {
-      return { ok: false, detail: `boot failed (${err.code || 'error'})` }
+      const age = Date.now() - statSync(hb).mtimeMs
+      return age >= 0 && age < HEARTBEAT_FRESH_MS
+    } catch { return false }
+  }
+
+  function bootOnce() {
+    if (inflightBoot) return inflightBoot
+    inflightBoot = (async () => {
+      try {
+        const boot = await runPs(cfg, cfg.elevBootPath, [], undefined, 45000)
+        const text = `${boot.stdout || ''}${boot.stderr || ''}`
+        if (/WORKER_READY|WORKER_ALREADY_RUNNING/.test(text)) return { ok: true }
+        // Report the first real ERROR line, not the constant "WORKER_DOWN" banner.
+        const errLine = (text.match(/^ERROR[: ].*$/m) || [])[0]
+        return { ok: false, detail: (errLine || text.trim().split('\n').pop() || 'boot produced no confirmation').trim() }
+      } catch (err) {
+        return { ok: false, detail: `boot failed (${err.code || 'error'})` }
+      } finally {
+        setTimeout(() => { inflightBoot = null }, 3000)
+      }
+    })()
+    return inflightBoot
+  }
+
+  /** Deliver one job, booting once if the worker looks dead. */
+  async function submit(script, timeoutSec) {
+    const run = () => runPs(cfg, cfg.elevRunPath, ['-TimeoutSec', String(timeoutSec)], script, (timeoutSec + 10) * 1000)
+    let first = await run()
+    let body = `${first.stdout || ''}${first.stderr ? `\n[stderr]\n${first.stderr}` : ''}`
+    const timedOut = /^TIMEOUT waiting for elevated worker/m.test(first.stdout || '')
+    if (timedOut && !workerAlive()) {
+      const boot = await bootOnce()
+      if (!boot.ok) return { output: body.trimEnd(), error: `elevated worker unavailable: ${boot.detail}` }
+      first = await run()
+      body = `${first.stdout || ''}${first.stderr ? `\n[stderr]\n${first.stderr}` : ''}`
     }
+    const m = body.match(/^EXIT=(-?\d+)/m)
+    const exitCode = m ? Number(m[1]) : undefined
+    const truncated = /<<<TRUNCATED \d+ lines>>>/.test(body)
+    return { output: body.trimEnd(), ...(exitCode !== undefined ? { exitCode } : {}), truncated }
   }
 
   const tool = {
@@ -134,7 +167,8 @@ export function apply(ctx, config = {}) {
       + 'The DSH process stays non-elevated; a hidden high-integrity worker executes the script and returns stdout/stderr. '
       + 'If the worker is not running it is started automatically (a single UAC prompt may appear). '
       + 'Use this only when a task genuinely needs admin rights. Returns the worker output including an EXIT=<code> line. '
-      + 'Keep scripts bounded; long-running work should be backgrounded inside the script itself.',
+      + 'A script that exceeds its timeout may still be running; expired jobs are dropped rather than executed late. '
+      + 'Keep scripts bounded; background long work inside the script itself.',
     parameters: PARAMETERS_SCHEMA,
     output: {
       schema: OUTPUT_SCHEMA,
@@ -148,21 +182,13 @@ export function apply(ctx, config = {}) {
       if (typeof script !== 'string' || script.trim().length === 0) {
         throw new Error('invalid arguments: script must be a non-empty string')
       }
-      const requested = typeof args.timeoutSec === 'number' && args.timeoutSec > 0
-        ? args.timeoutSec
-        : Math.ceil(cfg.timeoutMs / 1000)
+      // Accept a numeric string too: a model may send "60".
+      const raw = Number(args.timeoutSec)
+      const requested = Number.isFinite(raw) && raw > 0 ? raw : cfg.timeoutMs / 1000
       const timeoutSec = Math.min(Math.ceil(requested), MAX_TIMEOUT_SEC)
 
-      const boot = await ensureWorker()
-      if (!boot.ok) {
-        return { output: '', error: `elevated worker unavailable: ${boot.detail}` }
-      }
-
       try {
-        // Script goes over stdin; -Script no longer exists on the command line.
-        const { stdout, stderr } = await runPs(cfg, cfg.elevRunPath, ['-TimeoutSec', String(timeoutSec)], script, (timeoutSec + 10) * 1000)
-        const combined = `${stdout || ''}${stderr ? `\n[stderr]\n${stderr}` : ''}`.trimEnd()
-        return { output: combined }
+        return await submit(script, timeoutSec)
       } catch (err) {
         if (err.code === 'ETIMEDOUT') {
           return { output: '', error: `timed out after ${timeoutSec}s waiting for the elevated worker` }

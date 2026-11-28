@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="elevShield" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4f8cff"/>
+      <stop offset="1" stop-color="#2f5fd0"/>
+    </linearGradient>
+  </defs>
+  <path d="M18 4 L28 8 V17 C28 24 23.5 29 18 31.5 C12.5 29 8 24 8 17 V8 Z" fill="url(#elevShield)"/>
+  <path d="M18 4 L28 8 V17 C28 24 23.5 29 18 31.5 Z" fill="#000" opacity="0.06"/>
+  <circle cx="16.5" cy="16.5" r="4.2" fill="none" stroke="#fff" stroke-width="2"/>
+  <path d="M19.6 19.6 L24 24" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/>
+</svg>

@@ -1,23 +1,43 @@
-# 一键确保提权 worker 存活；跨会话/重启后调用一次即可。
-# 用法: & '<插件目录>\worker\elev_boot.ps1'
-# 可选环境变量：ELEV_DIR（队列根目录）、ELEV_PWSH（PS7 路径）、ELEV_WORKER（worker 脚本路径）
+# 确保提权 worker 存活；跨会话/重启后调用一次即可。
+# 环境变量：ELEV_DIR（队列根目录）、ELEV_PWSH（PS7 路径）、ELEV_WORKER（worker 脚本路径）
 $ErrorActionPreference = 'Stop'
 $dir    = if ($env:ELEV_DIR) { $env:ELEV_DIR } else { Join-Path $PSScriptRoot '.elev' }
 $run    = Join-Path $PSScriptRoot 'elev_run.ps1'
 $worker = if ($env:ELEV_WORKER) { $env:ELEV_WORKER } else { Join-Path $PSScriptRoot 'elev_worker.ps1' }
 $ps7    = if ($env:ELEV_PWSH) { $env:ELEV_PWSH } else { 'C:\Program Files\PowerShell\7\pwsh.exe' }
 
-function Test-Worker {
+# 与 worker 相同的 Mutex 名，用于轻量探测（不执行任何脚本）
+$mutexName = 'Global\DshElevatedPs_' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($dir)).Replace('/','_').Replace('+','_').Replace('=','')
+function Test-WorkerMutex {
+  $m = $null
+  try {
+    $m = New-Object System.Threading.Mutex($false, $mutexName)
+    return (-not $m.WaitOne(0))   # 能拿到 => 没有实例持有 => worker 不在
+  } catch {
+    # 名称退化路径
     try {
-        $out = & $run -Script '"PING_" + $PID' -TimeoutSec 3 2>&1 | Out-String
-        if ($out -match 'PING_\d+') { return $true }
-    } catch {}
-    return $false
+      $short = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($dir))[0..7])
+      $m = New-Object System.Threading.Mutex($false, ('Global\DshElevatedPs_' + $short))
+      return (-not $m.WaitOne(0))
+    } catch { return $false }
+  } finally { if ($m) { $m.Dispose() } }
+}
+
+# 功能探测：写一个临时脚本文件，用 -ScriptFile 投递无害 PING。
+# 跨完整性级别时 Mutex 句柄访问不可靠，功能探测才是权威判断。
+function Test-Worker {
+  try {
+    $probeFile = Join-Path $env:TEMP ('dsh_elev_probe_' + [guid]::NewGuid().ToString('N') + '.ps1')
+    [IO.File]::WriteAllText($probeFile, '"PING_" + $PID', [Text.UTF8Encoding]::new($false))
+    $out = & $run -TimeoutSec 3 -ScriptFile $probeFile 2>&1 | Out-String
+    Remove-Item $probeFile -Force -ErrorAction SilentlyContinue
+    if ($out -match 'PING_\d+') { return $true }
+  } catch {}
+  return $false
 }
 
 if (Test-Worker) {
     Write-Output 'WORKER_ALREADY_RUNNING'
-    & $run -Script '"PID=" + $PID + " ADMIN=" + ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)'
     exit 0
 }
 
@@ -27,25 +47,19 @@ if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Ou
 foreach ($p in @((Join-Path $dir 'queue'), (Join-Path $dir 'done'))) {
   if (-not (Test-Path $p)) { New-Item -ItemType Directory -Path $p -Force | Out-Null }
 }
-# 清掉可能残留的陈旧队列/结果
-Remove-Item (Join-Path $dir 'queue') -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $dir 'done') -Recurse -Force -ErrorAction SilentlyContinue
+# 只清理超过 30 分钟的陈旧 .tmp / .out 残留，不再整体删除队列目录（避免与运行中的 worker 竞态）
+$cutoff = (Get-Date).AddMinutes(-30)
+foreach ($p in @((Join-Path $dir 'queue'), (Join-Path $dir 'done'))) {
+  Get-ChildItem -LiteralPath $p -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cutoff } | Remove-Item -Force -ErrorAction SilentlyContinue
+}
 
 try {
-    # Start-Process -ArgumentList splits paths that contain spaces even as a
-    # single array element, so stage the worker script into a space-free path
-    # under the queue root before launching it.
+    # Start-Process -ArgumentList 会拆分含空格路径，先暂存 worker 到无空格路径
     $binDir = Join-Path $dir 'bin'
     New-Item -ItemType Directory -Path $binDir -Force | Out-Null
     $stagedWorker = Join-Path $binDir 'elev_worker.ps1'
     Copy-Item -LiteralPath $worker -Destination $stagedWorker -Force
-    # Also stage elev_run.ps1 with the same queue-root layout for consistency.
-    $stagedRun = Join-Path $binDir 'elev_run.ps1'
-    if (Test-Path (Join-Path $PSScriptRoot 'elev_run.ps1')) {
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'elev_run.ps1') -Destination $stagedRun -Force
-    }
-    # -Verb RunAs does not inherit environment variables, so pass the queue
-    # root and PS7 path explicitly. Quote values that may contain spaces.
+    # -Verb RunAs 不继承环境变量，显式传参
     $p = Start-Process -FilePath $ps7 -ArgumentList @(
         '-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File', $stagedWorker,
         '-ElevDir', ('"' + $dir + '"'),
@@ -60,11 +74,10 @@ Write-Output ("SPAWNED PID=" + $p.Id + " - waiting for ready...")
 $deadline = (Get-Date).AddSeconds(30)
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 500
-    if (Test-Worker) {
+    if (Test-Worker) {   # 功能探测：worker 能处理任务才算就绪
         Write-Output 'WORKER_READY'
-        & $run -Script '"PID=" + $PID + " ADMIN=" + ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)'
         exit 0
     }
 }
-Write-Output 'ERROR: worker did not become ready in 30s (UAC可能被拒)'
+Write-Output 'ERROR: worker did not become ready in 30s'
 exit 4

@@ -18,7 +18,7 @@ index.js  ──execFile──▶  elev_run.ps1（普通权限，原子投递）
                               │ 写 .elev/queue/<guid>.ps1
                               ▼
                         常驻 worker（Start-Process -Verb RunAs，High 完整性，隐藏窗口）
-                              │ spawn pwsh -Command <script>
+                              │ spawn pwsh -File <job.ps1>
                               ▼
                         .elev/done/<guid>.out
                               │ 轮询读取
@@ -118,4 +118,4 @@ dsh-elevated-ps/
     └── elev_worker.ps1   # 常驻高权限 worker（单例锁、心跳、ACL 加固、过期校验）
 ```
 
-worker 通过 `-File <队列脚本路径>` 执行任务（脚本内容不进命令行），并按系统 OEM 代码页解码子进程输出，避免中文乱码。
+worker 通过 `-File <队列脚本路径>` 执行任务（脚本内容不进命令行），并严格 UTF-8 优先、非法序列回退 GBK 解码子进程输出，避免中文乱码。

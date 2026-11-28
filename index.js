@@ -86,7 +86,14 @@ function runPs(cfg, scriptFile, args, scriptText, timeoutMs) {
       '-ExecutionPolicy', 'Bypass', '-File', scriptFile, ...args,
     ], {
       windowsHide: true,
-      env: { ...process.env, ELEV_DIR: cfg.elevDir, ELEV_PWSH: cfg.pwshPath },
+      env: {
+        ...process.env,
+        ELEV_DIR: cfg.elevDir,
+        ELEV_PWSH: cfg.pwshPath,
+        // The worker only hardens ACLs for a trusted root; a custom elevDir is
+        // authorized here so a configured path is not silently rejected.
+        ELEV_TRUSTED_ROOT: cfg.elevDir,
+      },
     })
     let stdout = '', stderr = '', done = false
     const finish = (fn, value) => { if (!done) { done = true; clearTimeout(timer); fn(value) } }
@@ -147,7 +154,7 @@ export function apply(ctx, config = {}) {
     const run = () => runPs(cfg, cfg.elevRunPath, ['-TimeoutSec', String(timeoutSec)], script, (timeoutSec + 10) * 1000)
     let first = await run()
     let body = `${first.stdout || ''}${first.stderr ? `\n[stderr]\n${first.stderr}` : ''}`
-    const timedOut = /^TIMEOUT waiting for elevated worker/m.test(first.stdout || '')
+    const timedOut = /^STATUS=TIMEOUT$/m.test(first.stdout || '') || /^TIMEOUT waiting for elevated worker/m.test(first.stdout || '')
     if (timedOut && !workerAlive()) {
       const boot = await bootOnce()
       if (!boot.ok) return { output: body.trimEnd(), error: `elevated worker unavailable: ${boot.detail}` }
@@ -157,7 +164,21 @@ export function apply(ctx, config = {}) {
     const m = body.match(/^EXIT=(-?\d+)/m)
     const exitCode = m ? Number(m[1]) : undefined
     const truncated = /<<<TRUNCATED \d+ lines>>>/.test(body)
-    return { output: body.trimEnd(), ...(exitCode !== undefined ? { exitCode } : {}), truncated }
+    const output = body.trimEnd()
+
+    // A timeout or an expired job is not a success: surface it as an error so the
+    // model does not read a bare output string as a completed run.
+    if (/^STATUS=TIMEOUT$/m.test(body)) {
+      return {
+        output,
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        error: `timed out after ${timeoutSec}s; the job was not completed (an already-running script cannot be recalled)`,
+      }
+    }
+    if (/^EXIT=SKIPPED_EXPIRED$/m.test(body)) {
+      return { output, error: 'job expired before the worker could run it, so it was dropped rather than executed' }
+    }
+    return { output, ...(exitCode !== undefined ? { exitCode } : {}), truncated }
   }
 
   const tool = {

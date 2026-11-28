@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "提权 PowerShell",
+    "description": "新增 elevated_ps 工具，通过常驻隐藏 worker 以管理员权限执行 PowerShell 7 脚本，同时保持 Harness 主进程非提权。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,6 +1,6 @@
 # 确保提权 worker 存活；跨会话/重启后调用一次即可。
 # 环境变量：ELEV_DIR（队列根目录）、ELEV_PWSH（PS7 路径）、ELEV_WORKER（worker 脚本路径）
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 
 $dir    = if ($env:ELEV_DIR) { $env:ELEV_DIR } else { Join-Path $env:LOCALAPPDATA 'dsh-elevated-ps' }
 $dir    = [IO.Path]::GetFullPath($dir).TrimEnd('\')
@@ -8,32 +8,20 @@ $run    = Join-Path $PSScriptRoot 'elev_run.ps1'
 $worker = if ($env:ELEV_WORKER) { $env:ELEV_WORKER } else { Join-Path $PSScriptRoot 'elev_worker.ps1' }
 $ps7    = if ($env:ELEV_PWSH) { $env:ELEV_PWSH } else { 'C:\Program Files\PowerShell\7\pwsh.exe' }
 
-# --- 功能探测：写临时脚本文件，用 -ScriptFile 投递无害 PING ---
-function Test-Worker {
-    $probeFile = Join-Path $env:TEMP ('dsh_elev_probe_' + [guid]::NewGuid().ToString('N') + '.ps1')
-    try {
-        [IO.File]::WriteAllText($probeFile, '"PING_" + $PID', [Text.UTF8Encoding]::new($false))
-        $out = & $run -TimeoutSec 3 -ScriptFile $probeFile 2>&1 | Out-String
-        if ($out -match 'PING_\d+') { return $true }
-    } catch {
-    } finally {
-        Remove-Item $probeFile -Force -ErrorAction SilentlyContinue
-    }
-    return $false
-}
-
-# --- 心跳探测：worker 主循环每轮写时间戳；10 秒内更新即视为存活（不占任务槽） ---
+# --- 心跳探测：worker 主循环与任务执行期间都会刷新；LEB 内更新即视为存活 ---
+# 不使用"投递 PING 任务"的方式探活：worker 忙时 PING 会排在队列里得不到执行，
+# 造成"忙 == 死"的误判，进而白弹一次 UAC。
+$HEARTBEAT_FRESH_SEC = 12
 function Test-Heartbeat {
     $hb = Join-Path $dir 'worker.heartbeat'
     if (-not (Test-Path -LiteralPath $hb)) { return $false }
     try {
         $age = ((Get-Date) - (Get-Item -LiteralPath $hb).LastWriteTime).TotalSeconds
-        return ($age -ge 0 -and $age -lt 10)
+        return ($age -ge 0 -and $age -lt $HEARTBEAT_FRESH_SEC)
     } catch { return $false }
 }
 
-# 心跳新鲜 或 功能探测通过 => 已就绪
-if ((Test-Heartbeat) -or (Test-Worker)) {
+if (Test-Heartbeat) {
     Write-Output 'WORKER_ALREADY_RUNNING'
     exit 0
 }
@@ -44,44 +32,29 @@ if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Ou
 foreach ($p in @((Join-Path $dir 'queue'), (Join-Path $dir 'done'))) {
   if (-not (Test-Path $p)) { New-Item -ItemType Directory -Path $p -Force | Out-Null }
 }
-# 只清理超过 30 分钟的陈旧 .tmp 残留，不整体删除队列（避免与运行中的 worker 竞态）
+
+# 只清理超过 30 分钟的陈旧中间产物，不整体删除队列（避免与运行中的 worker 竞态）
 $cutoff = (Get-Date).AddMinutes(-30)
 foreach ($p in @((Join-Path $dir 'queue'), (Join-Path $dir 'done'))) {
   Get-ChildItem -LiteralPath $p -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.LastWriteTime -lt $cutoff -and ($_.Name -like '*.tmp' -or $_.Name -like '*.out') } |
+    Where-Object {
+      $_.LastWriteTime -lt $cutoff -and (
+        $_.Name -like '*.tmp' -or $_.Name -like '*.out' -or $_.Name -like '*.raw' -or $_.Name -like '*.rawerr'
+      )
+    } |
     Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
-# --- 暂存 worker 到无空格的固定路径 ---
-# 用户目录可能含空格（C:\Users\John Smith\...），必须换到无空格位置；
-# 同时复制后校验 SHA256，防止 Copy 与 Start-Process 之间被同用户进程替换（TOCTOU）。
-$stageDir = 'C:\ProgramData\dsh-elevated-ps\bin'
-try {
-    New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-} catch {
-    Write-Output "ERROR: cannot create staging dir $stageDir"
-    exit 3
-}
-$stagedWorker = Join-Path $stageDir 'elev_worker.ps1'
-try {
-    Copy-Item -LiteralPath $worker -Destination $stagedWorker -Force
-    $srcHash = (Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash
-    $dstHash = (Get-FileHash -LiteralPath $stagedWorker -Algorithm SHA256).Hash
-    if ($srcHash -ne $dstHash) {
-        Write-Output 'ERROR: staged worker hash mismatch (possible tampering)'
-        exit 3
-    }
-} catch {
-    Write-Output ('ERROR staging worker: ' + $_.Exception.Message)
-    exit 3
-}
-
-# --- 启动（-Verb RunAs 不继承环境变量，参数显式传递；含空格值必须加引号） ---
+# --- 启动 ---
+# 不再把 worker 复制到 ProgramData 暂存：含空格路径用引号包裹已足够（已实测），
+# 少一个"暂存目录被低权限进程抢占替换"的攻击面。
+# -Verb RunAs 不继承环境变量，故队列根与 PS7 路径通过参数显式传递。
 try {
     $p = Start-Process -FilePath $ps7 -ArgumentList @(
-        '-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File', ('"'+$stagedWorker+'"'),
+        '-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File', ('"'+$worker+'"'),
         '-ElevDir', ('"' + $dir + '"'),
-        '-ElevPwsh', ('"' + $ps7 + '"')
+        '-ElevPwsh', ('"' + $ps7 + '"'),
+        '-TrustedRoot', ('"' + $dir + '"')
     ) -Verb RunAs -PassThru -WindowStyle Hidden -ErrorAction Stop
 } catch {
     Write-Output ('ERROR starting worker: ' + $_.Exception.Message)
@@ -92,7 +65,7 @@ Write-Output ("SPAWNED PID=" + $p.Id + " - waiting for ready...")
 $deadline = (Get-Date).AddSeconds(40)
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 500
-    if ((Test-Heartbeat) -or (Test-Worker)) {
+    if (Test-Heartbeat) {
         Write-Output 'WORKER_READY'
         exit 0
     }

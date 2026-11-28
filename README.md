@@ -91,24 +91,31 @@ ADMIN=True
 - 当前用户有管理员凭据（首次会弹 UAC）。
 - DeepSeek Harness（测试版本 0.2.2-rc.5）。
 
-## 限制
+## 限制与信任边界
 
-- worker 单线程：长任务会阻塞后续投递；长脚本内部请用 `Start-Job` / `Start-Process` 后台化后立刻返回。
+- worker 单线程：长任务会让后续任务排队等待（不会误判为宕机）；长脚本内部请用 `Start-Job` / `Start-Process` 后台化后立刻返回。
+- 任务失败后可通过返回值判断；工具返回结构化 `exitCode` / `truncated` 字段。
+- **超时语义**：调用方超时后，未开始执行的任务会因 deadline 过期被丢弃（返回 `EXIT=SKIPPED_EXPIRED`），**不会**在之后被偷偷执行；但已经开始执行的任务无法召回。
 - 重启或注销后 worker 消失，下次工具调用会自动尝试重启（需 UAC）。
 - 仅 Windows；输出按前 1000 + 末 200 行截断。
+- **⚠️ 信任边界**：worker 运行期间，凡是以当前用户身份运行的任何进程（含恶意软件、被劫持的编辑器/浏览器扩展）都可以向队列目录投递脚本并获得管理员执行权限，且**不会再触发 UAC 提示**。这是本插件"免重复授权"设计的固有代价。不要在不信任本机进程的环境里长期保持 worker 运行；用完可结束该进程。
+- 队列目录的 ACL 会剥离除"当前用户 / Administrators / SYSTEM"之外的一切写权限，并对 `ELEV_DIR` 做白名单校验（只接受 `%LOCALAPPDATA%\dsh-elevated-ps` 或 `%TEMP%\dsh-elevated-ps`），避免被诱导改写任意目录 ACL。
 
 ## 目录结构
 
 ```
-dsh-elev-plugin/
-├── index.js              # 插件入口：注册 elevated_ps 工具，惰性启动 worker
+dsh-elevated-ps/
+├── index.js              # 插件入口：注册 elevated_ps 工具，心跳探测 + 惰性启动 worker
 ├── cordis.patch.yml      # bundle patch
 ├── package.json
 ├── icon.svg
+├── LICENSE
 ├── locale/{en,zh}.json   # 插件管理器显示元数据
 ├── docs/DETAIL.md        # 插件管理器详情页
 └── worker/
-    ├── elev_boot.ps1     # 启动/恢复 worker（UAC）
-    ├── elev_run.ps1      # 前端：原子投递 + 等待结果
-    └── elev_worker.ps1   # 常驻高权限 worker
+    ├── elev_boot.ps1     # 启动/恢复 worker（UAC，暂存到无空格路径 + SHA256 校验）
+    ├── elev_run.ps1      # 前端：原子投递（含 deadline）+ 等待结果
+    └── elev_worker.ps1   # 常驻高权限 worker（单例锁、心跳、ACL 加固、过期校验）
 ```
+
+worker 通过 `-File <队列脚本路径>` 执行任务（脚本内容不进命令行），并按系统 OEM 代码页解码子进程输出，避免中文乱码。

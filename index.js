@@ -6,31 +6,32 @@
  * non-elevated; a hidden high-integrity worker executes the payload and
  * returns its output. All paths resolve relative to this plugin's own
  * directory, so the bundle is portable across machines.
+ *
+ * Security notes:
+ *  - The script is delivered to elev_run.ps1 over stdin, never as a command
+ *    line argument (avoids ENAMETOOLONG and process-list disclosure).
+ *  - The worker holds a named Mutex so only one elevated instance runs.
+ *  - Results are written atomically by the worker.
  */
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
+import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 
-const execFileAsync = promisify(execFile)
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const WORKER_DIR = join(PLUGIN_DIR, 'worker')
 
 export const name = 'elevated-ps'
 export const inject = ['tools']
 
-// Values consumed in apply() with built-in defaults; no schemastery Config export
-// is declared on purpose (a plain object would be probed for .validate()).
 const DEFAULTS = {
   elevRunPath: join(WORKER_DIR, 'elev_run.ps1'),
   elevBootPath: join(WORKER_DIR, 'elev_boot.ps1'),
   pwshPath: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
-  // Queue root lives in the user profile so it is writable even when the
-  // plugin itself is installed under a read-only location.
   elevDir: join(homedir(), 'AppData', 'Local', 'dsh-elevated-ps'),
   timeoutMs: 120000,
 }
+const MAX_TIMEOUT_SEC = 600
 
 function resolveConfig(config) {
   const pick = (key) => typeof config[key] === 'string' && config[key] ? config[key] : DEFAULTS[key]
@@ -44,7 +45,6 @@ function resolveConfig(config) {
   }
 }
 
-// Raw JSON Schema subset enforced by ToolsService.register().
 const PARAMETERS_SCHEMA = {
   type: 'object',
   properties: {
@@ -58,7 +58,7 @@ const PARAMETERS_SCHEMA = {
     },
     timeoutSec: {
       type: 'number',
-      description: 'Seconds to wait for the elevated worker. Defaults to 120. Increase for longer scripts.',
+      description: `Seconds to wait for the elevated worker. Defaults to 120, capped at ${MAX_TIMEOUT_SEC}.`,
     },
   },
   required: ['description', 'script'],
@@ -73,37 +73,57 @@ const OUTPUT_SCHEMA = {
   },
 }
 
-function runPs(cfg, scriptArgs, extraEnv, timeoutMs) {
-  return execFileAsync(cfg.pwshPath, [
-    '-NoLogo', '-NoProfile', '-NonInteractive',
-    ...scriptArgs,
-  ], {
-    timeout: timeoutMs,
-    maxBuffer: 8 * 1024 * 1024,
-    windowsHide: true,
-    env: { ...process.env, ...extraEnv },
+/** Run a ps1 file with args; optionally feed scriptText over stdin. Resolves with {stdout, stderr, code}. */
+function runPs(cfg, scriptFile, args, scriptText, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cfg.pwshPath, [
+      '-NoLogo', '-NoProfile', '-NonInteractive',
+      '-ExecutionPolicy', 'Bypass', '-File', scriptFile, ...args,
+    ], {
+      windowsHide: true,
+      env: { ...process.env, ELEV_DIR: cfg.elevDir, ELEV_PWSH: cfg.pwshPath },
+    })
+    let stdout = '', stderr = '', done = false
+    const timer = setTimeout(() => {
+      if (done) return
+      done = true
+      child.kill()
+      const e = new Error('process timed out')
+      e.code = 'ETIMEDOUT'
+      reject(e)
+    }, timeoutMs)
+    child.stdout.on('data', (d) => { stdout += d })
+    child.stderr.on('data', (d) => { stderr += d })
+    child.on('error', (e) => { if (!done) { done = true; clearTimeout(timer); reject(e) } })
+    child.on('close', (code) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve({ stdout, stderr, code })
+    })
+    if (scriptText !== undefined) {
+      child.stdin.write(scriptText, 'utf8')
+    }
+    child.stdin.end()
   })
 }
 
 export function apply(ctx, config = {}) {
   const cfg = resolveConfig(config)
-  // Every child process shares the same queue root.
-  const env = { ELEV_DIR: cfg.elevDir, ELEV_PWSH: cfg.pwshPath }
 
   async function ensureWorker() {
-    // Probe with a 3s call; if it answers, the worker is alive.
+    // Lightweight probe first: a harmless PING over stdin. Only boot if it fails.
     try {
-      const probe = await runPs(cfg, ['-File', cfg.elevRunPath, '-Script', '"PING_" + $PID', '-TimeoutSec', '3'], env, 8000)
+      const probe = await runPs(cfg, cfg.elevRunPath, ['-TimeoutSec', '3'], '"PING_" + $PID', 8000)
       if (/PING_\d+/.test(probe.stdout || '')) return { ok: true }
-    } catch { /* fall through to boot */ }
-    // Worker down: launch it via the boot script (shows one UAC prompt),
-    // waiting up to 40s for it to become ready.
+    } catch { /* worker not ready; boot below */ }
     try {
-      const boot = await runPs(cfg, ['-File', cfg.elevBootPath], env, 45000)
+      const boot = await runPs(cfg, cfg.elevBootPath, [], undefined, 45000)
       if (/WORKER_READY|WORKER_ALREADY_RUNNING/.test(boot.stdout || '')) return { ok: true }
-      return { ok: false, detail: (boot.stdout || boot.stderr || 'boot produced no confirmation').trim() }
+      // Do not echo full paths from the boot output back to the model.
+      return { ok: false, detail: (boot.stdout || '').split('\n')[0].trim() || 'boot produced no confirmation' }
     } catch (err) {
-      return { ok: false, detail: `boot failed: ${err.message}` }
+      return { ok: false, detail: `boot failed (${err.code || 'error'})` }
     }
   }
 
@@ -128,9 +148,10 @@ export function apply(ctx, config = {}) {
       if (typeof script !== 'string' || script.trim().length === 0) {
         throw new Error('invalid arguments: script must be a non-empty string')
       }
-      const timeoutSec = typeof args.timeoutSec === 'number' && args.timeoutSec > 0
+      const requested = typeof args.timeoutSec === 'number' && args.timeoutSec > 0
         ? args.timeoutSec
         : Math.ceil(cfg.timeoutMs / 1000)
+      const timeoutSec = Math.min(Math.ceil(requested), MAX_TIMEOUT_SEC)
 
       const boot = await ensureWorker()
       if (!boot.ok) {
@@ -138,19 +159,15 @@ export function apply(ctx, config = {}) {
       }
 
       try {
-        const { stdout, stderr } = await runPs(cfg, [
-          '-File', cfg.elevRunPath,
-          '-Script', script,
-          '-TimeoutSec', String(timeoutSec),
-        ], env, (timeoutSec + 10) * 1000)
+        // Script goes over stdin; -Script no longer exists on the command line.
+        const { stdout, stderr } = await runPs(cfg, cfg.elevRunPath, ['-TimeoutSec', String(timeoutSec)], script, (timeoutSec + 10) * 1000)
         const combined = `${stdout || ''}${stderr ? `\n[stderr]\n${stderr}` : ''}`.trimEnd()
         return { output: combined }
       } catch (err) {
-        const out = `${err.stdout || ''}${err.stderr ? `\n[stderr]\n${err.stderr}` : ''}`.trimEnd()
-        if (err.killed || err.code === 'ETIMEDOUT') {
-          return { output: out, error: `timed out after ${timeoutSec}s waiting for the elevated worker` }
+        if (err.code === 'ETIMEDOUT') {
+          return { output: '', error: `timed out after ${timeoutSec}s waiting for the elevated worker` }
         }
-        return { output: out, error: `elevated worker invocation failed: ${err.message}` }
+        return { output: '', error: `elevated worker invocation failed (${err.code || 'error'})` }
       }
     },
   }

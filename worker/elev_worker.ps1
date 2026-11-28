@@ -11,7 +11,31 @@ $ps7 = if ($ElevPwsh) { $ElevPwsh } elseif ($env:ELEV_PWSH) { $env:ELEV_PWSH } e
 function W([string]$m){ Add-Content -Path $log -Value ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m) -Encoding UTF8 }
 
 New-Item -ItemType Directory -Path $queue,$done -Force | Out-Null
-"" | Set-Content $log -Encoding UTF8
+
+# 单例锁：基于绝对路径派生的命名 Mutex，防止多个 worker 同时消费队列
+$mutexName = 'Global\DshElevatedPs_' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($dir)).Replace('/','_').Replace('+','_').Replace('=','')
+$singleton = $null
+try {
+  $singleton = New-Object System.Threading.Mutex($true, $mutexName, [ref]$null)
+} catch {
+  # Mutex 名可能超长或含非法字符，退化为用户目录短哈希
+  try {
+    $short = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($dir))[0..7])
+    $singleton = New-Object System.Threading.Mutex($true, ('Global\DshElevatedPs_' + $short), [ref]$null)
+  } catch {}
+}
+if ($singleton -eq $null -or -not $singleton.WaitOne(0)) {
+  # 已有实例在运行，安静退出
+  if ($singleton) { $singleton.Dispose() }
+  exit 0
+}
+
+# 日志轮转：超过 1MB 时归档，不再每次启动清空历史
+try {
+  if ((Test-Path $log) -and ((Get-Item $log).Length -gt 1MB)) {
+    Move-Item -LiteralPath $log -Destination ($log + '.old') -Force
+  }
+} catch {}
 W ("WORKER START PID=" + $PID + " ADMIN=" + ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
 
 # ACL 加固：断开继承，白名单之外任何带写权限的 ACE 全部剥离（含无法解析的动态 SID）
@@ -42,30 +66,41 @@ try {
   W 'ACL_HARDENED'
 } catch { W ("ACL_HARDEN_FAILED " + $_.Exception.Message) }
 
-while ($true) {
-  $job = Get-ChildItem -Path $queue -Filter '*.ps1' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -First 1
-  if (-not $job) { Start-Sleep -Milliseconds 400; continue }
-  $id = [IO.Path]::GetFileNameWithoutExtension($job.Name)
-  $script = Get-Content -Path $job.FullName -Raw -Encoding UTF8
-  $result = Join-Path $done ($id + '.out')
-  Remove-Item $job.FullName -Force -ErrorAction SilentlyContinue
-  if (Test-Path $result) { Remove-Item $result -Force -ErrorAction SilentlyContinue }
-  W ("RUN " + $id)
-  try {
-    $raw = & $ps7 -NoLogo -NoProfile -NonInteractive -Command $script 2>&1
-    $code = $LASTEXITCODE
-    $lineCount = @($raw).Count
-    if ($lineCount -gt 1200) {
-      $head = @($raw | Select-Object -First 1000)
-      $tail = @($raw | Select-Object -Last 200)
-      $out = ($head -join "`n") + "`n... [TRUNCATED $($lineCount - 1200) lines] ...`n" + ($tail -join "`n")
-    } else {
-      $out = $raw | Out-String
+try {
+  while ($true) {
+    $job = Get-ChildItem -Path $queue -Filter '*.ps1' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -First 1
+    if (-not $job) { Start-Sleep -Milliseconds 400; continue }
+    $id = [IO.Path]::GetFileNameWithoutExtension($job.Name)
+    $jobPath = $job.FullName
+    $result = Join-Path $done ($id + '.out')
+    $resultTmp = Join-Path $done ($id + '.tmp')
+    if (Test-Path $result) { Remove-Item $result -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $resultTmp) { Remove-Item $resultTmp -Force -ErrorAction SilentlyContinue }
+    W ("RUN " + $id)
+    try {
+      # 用 -File 执行队列脚本文件（短路径参数）：脚本内容不进命令行，
+      # 规避命令行长度限制，也避免 -Command 传超长脚本时的编码/句柄问题。
+      $raw = & $ps7 -NoLogo -NoProfile -ExecutionPolicy Bypass -NonInteractive -File $jobPath 2>&1
+      $code = $LASTEXITCODE
+      $lineCount = @($raw).Count
+      if ($lineCount -gt 1200) {
+        $head = @($raw | Select-Object -First 1000)
+        $tail = @($raw | Select-Object -Last 200)
+        $out = ($head -join "`n") + "`n... [TRUNCATED $($lineCount - 1200) lines] ...`n" + ($tail -join "`n")
+      } else {
+        $out = $raw | Out-String
+      }
+      $payload = "EXIT=$code`n" + $out
+    } catch {
+      $payload = "EXCEPTION=`n" + ($_ | Out-String)
     }
-    $payload = "EXIT=$code`n" + $out
-  } catch {
-    $payload = "EXCEPTION=`n" + ($_ | Out-String)
+    # 原子写结果：先写 .tmp 再重命名，前端只认 .out
+    [IO.File]::WriteAllText($resultTmp, $payload, [Text.UTF8Encoding]::new($false))
+    [IO.File]::Move($resultTmp, $result)
+    # 执行完成后再删除队列脚本（-File 执行期间文件必须存在）
+    Remove-Item $jobPath -Force -ErrorAction SilentlyContinue
+    W ("DONE " + $id)
   }
-  [IO.File]::WriteAllText($result, $payload, [Text.UTF8Encoding]::new($false))
-  W ("DONE " + $id)
+} finally {
+  if ($singleton) { $singleton.ReleaseMutex(); $singleton.Dispose() }
 }
